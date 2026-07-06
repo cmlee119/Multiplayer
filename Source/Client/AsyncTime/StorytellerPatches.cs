@@ -124,19 +124,76 @@ static class MapContextIncidentExecute
     }
 }
 
-[HarmonyPatch(typeof(Settlement), nameof(Settlement.IncidentTargetTags))]
-static class SettlementIncidentTargetTagsPatch
+// RimWorld 1.6 grants the Map_PlayerHome incident-target tag far more broadly than 1.5:
+//  - Settlement.IncidentTargetTags treats any settlement without pawns hostile to the current
+//    Faction.OfPlayer (SettlementDefeatUtility.IsDefeated) as the player's home;
+//  - MapParent.IncidentTargetTags yields it for every gravship-landed map (Odyssey), and funnels
+//    the def/comp-level tags of every non-overriding subclass (Site, space sites, EscapeShip);
+//  - DestroyedSettlement.IncidentTargetTags yields it unconditionally.
+//
+// The storyteller is ticked once per player faction (FactionRepeater) with Faction.OfPlayer swapped,
+// so under multifaction every other co-op player's home map passes those checks for every faction:
+// each faction's storyteller generates raids targeting the same map, multiplying raids by the
+// player-faction count and routing the letters to the wrong player. See rwmt/Multiplayer#659.
+//
+// Restore the 1.5 rule at the generation stage: a map is Map_PlayerHome only for the faction that
+// owns its world object. A foreign/defeated/factionless parent degrades to the vanilla fallback tag
+// (Map_Misc), kept only when the ticking faction actually has colonists standing on the map — the
+// same presence gate previously applied to Map_Misc alone. Only synchronized simulation state is
+// read (Faction.OfPlayer during the tick is the repeated faction on every client; parent faction;
+// spawned pawn lists) and no Rand is consumed, so the result is identical on every client.
+[HarmonyPatch]
+static class IncidentTargetTagsPatch
 {
-    static IEnumerable<IncidentTargetTagDef> Postfix(IEnumerable<IncidentTargetTagDef> tags, Settlement __instance)
+    static IEnumerable<MethodBase> TargetMethods()
+    {
+        yield return AccessTools.DeclaredMethod(typeof(MapParent), nameof(MapParent.IncidentTargetTags));
+        yield return AccessTools.DeclaredMethod(typeof(Settlement), nameof(Settlement.IncidentTargetTags));
+        yield return AccessTools.DeclaredMethod(typeof(DestroyedSettlement), nameof(DestroyedSettlement.IncidentTargetTags));
+    }
+
+    static IEnumerable<IncidentTargetTagDef> Postfix(IEnumerable<IncidentTargetTagDef> tags, MapParent __instance)
     {
         foreach (var tag in tags)
         {
-            // Only return Map_Misc if player's faction is (heuristically) visiting the map
-            // This affects multifaction where the storyteller ticks on every settlement for every faction separately
-            if (tag != IncidentTargetTagDefOf.Map_Misc ||
-                Find.AnyPlayerHomeMap != null && __instance.Map is { } m && m.mapPawns.AnyColonistSpawned)
-                yield return tag;
+            // Map_PlayerHome belongs only to the faction that owns this map; for any other ticking
+            // faction degrade it to Map_Misc (kept only when that faction is visiting the map).
+            if (tag == IncidentTargetTagDefOf.Map_PlayerHome && !IsPlayerHomeForCurrentFaction(__instance))
+            {
+                if (TickingFactionIsVisiting(__instance))
+                    yield return IncidentTargetTagDefOf.Map_Misc;
+                continue;
+            }
+
+            // Only return Map_Misc if the player's faction is (heuristically) visiting the map.
+            // This affects multifaction where the storyteller ticks on every settlement per faction.
+            if (tag == IncidentTargetTagDefOf.Map_Misc && !TickingFactionIsVisiting(__instance))
+                continue;
+
+            yield return tag;
         }
+    }
+
+    static bool IsPlayerHomeForCurrentFaction(MapParent parent)
+    {
+        // Own world object (1.5 semantics).
+        if (parent.Faction == Faction.OfPlayer)
+            return true;
+
+        // Another player faction's home is never ours.
+        if (parent.Faction is { IsPlayer: true })
+            return false;
+
+        // Defeated/destroyed/factionless parent (the cases 1.6 widened): a home only for a faction
+        // whose colonists are actually standing on the map.
+        return TickingFactionIsVisiting(parent);
+    }
+
+    static bool TickingFactionIsVisiting(MapParent parent)
+    {
+        return Find.AnyPlayerHomeMap != null
+            && parent.Map is { } map
+            && map.mapPawns.AnyColonistSpawned;
     }
 }
 
