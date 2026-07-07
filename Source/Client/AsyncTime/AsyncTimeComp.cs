@@ -138,6 +138,10 @@ namespace Multiplayer.Client
 
                 QuestManagerTickAsyncTime();
 
+                // Odyssey's pursuing-mechanoids scenario schedules its raid on the world clock; run it
+                // per map here so the countdown follows this map's local time. See PursuingMechanoidsPatches.
+                AsyncTime.AsyncPursuingMechanoids.Tick(map);
+
                 map.MapPostTick();
                 Find.TickManager.ticksThisFrame = 1;
                 map.postTickVisuals.ProcessPostTickVisuals();
